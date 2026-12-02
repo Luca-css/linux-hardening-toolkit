@@ -1,0 +1,18 @@
+# Relatórios gerados
+audit_*.txt
+audit_*_report.html
+hardening_*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# IDE / SO
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
