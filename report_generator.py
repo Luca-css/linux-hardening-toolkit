@@ -8,13 +8,15 @@ Uso:
     python3 report_generator.py audit_hostname_20240101_120000.txt --output report.html
 """
 
+from __future__ import annotations
+
+import argparse
 import re
 import sys
-import argparse
-import json
-from pathlib import Path
-from datetime import datetime
 from collections import defaultdict
+from datetime import datetime
+from html import escape
+from pathlib import Path
 
 # ── Categorias reconhecidas ────────────────────────────────────────────────
 CATEGORIES = {
@@ -32,7 +34,11 @@ CATEGORIES = {
     "12.": "Ferramentas de Segurança",
 }
 
-SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "OK": 4}
+SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "OK"]
+SEVERITY_ORDER = {sev: i for i, sev in enumerate(SEVERITIES)}
+
+# Peso de cada severidade no score (mesma regra do audit.sh)
+SEVERITY_PENALTY = {"CRITICAL": 10, "HIGH": 5, "MEDIUM": 2, "LOW": 1, "OK": 0}
 
 SEVERITY_META = {
     "CRITICAL": {"color": "#f85149", "bg": "rgba(248,81,73,0.12)",  "border": "rgba(248,81,73,0.35)",  "icon": "🔴", "label": "Crítico"},
@@ -68,6 +74,8 @@ class AuditParser:
     )
     DETAIL_RE = re.compile(r"^\s{13}(.+)")
     SCORE_RE  = re.compile(r"Score de Segurança\s*[:\-]?\s*(\d+)\s*/\s*100", re.IGNORECASE)
+    # Cabeçalho de seção: "1. ...", "10. ...", "11b. ..."
+    SECTION_RE = re.compile(r"^(\d+)[a-z]?\.\s")
 
     def __init__(self):
         self.findings:   list[dict] = []
@@ -99,12 +107,10 @@ class AuditParser:
                 self.score = int(m.group(1))
                 continue
 
-            # Detecta cabeçalho de seção
-            stripped = line.strip()
-            for prefix, name in CATEGORIES.items():
-                if re.match(rf"^{re.escape(prefix)}", stripped, re.IGNORECASE):
-                    self.current_section = name
-                    break
+            # Detecta cabeçalho de seção (o número exato evita que "10." case com "1.")
+            m = self.SECTION_RE.match(line.strip())
+            if m and f"{m.group(1)}." in CATEGORIES:
+                self.current_section = CATEGORIES[f"{m.group(1)}."]
 
             # Finding
             m = self.FINDING_RE.match(line)
@@ -145,6 +151,35 @@ class AuditParser:
                 return rem
         return ""
 
+# ── Score ──────────────────────────────────────────────────────────────────
+def compute_score(counts: dict) -> int:
+    """Calcula o score 0–100 a partir das contagens por severidade.
+
+    Cada finding vale 10 pontos; CRITICAL perde 10, HIGH 5, MEDIUM 2 e LOW 1.
+    Sem nenhum finding o score é 100.
+    """
+    total = sum(counts.get(sev, 0) for sev in SEVERITIES)
+    if total == 0:
+        return 100
+    issues = sum(counts.get(sev, 0) * SEVERITY_PENALTY[sev] for sev in SEVERITIES)
+    max_pts = total * 10
+    return max(0, int((max_pts - issues) / max_pts * 100))
+
+
+def score_label(score: int) -> tuple[str, str]:
+    """Retorna (cor, rótulo) para o score."""
+    if score >= 80:
+        return "#56d364", "Excelente"
+    if score >= 60:
+        return "#e3b341", "Razoável"
+    return "#f85149", "Crítico"
+
+
+def default_output_path(input_path: Path) -> Path:
+    """audit_host_x.txt → audit_host_x_report.html (mesmo diretório)."""
+    return input_path.with_name(f"{input_path.stem}_report.html")
+
+
 # ── HTML Generator ─────────────────────────────────────────────────────────
 def score_gauge_svg(score: int) -> str:
     """Gera SVG de gauge circular (0–100)."""
@@ -153,8 +188,7 @@ def score_gauge_svg(score: int) -> str:
     circumf   = 2 * 3.14159 * radius
     dash      = (score / 100) * circumf
     gap       = circumf - dash
-    color     = "#56d364" if score >= 80 else ("#e3b341" if score >= 60 else "#f85149")
-    label     = "Excelente" if score >= 80 else ("Razoável" if score >= 60 else "Crítico")
+    color, label = score_label(score)
 
     return f"""<svg viewBox="0 0 140 140" width="140" height="140" style="display:block;margin:0 auto;">
   <circle cx="{cx}" cy="{cy}" r="{radius}" fill="none" stroke="#1e3a5f" stroke-width="10"/>
@@ -169,15 +203,17 @@ def score_gauge_svg(score: int) -> str:
 </svg>"""
 
 
-def build_html(parser: AuditParser) -> str:
+def build_html(parser: AuditParser, generated_at: str | None = None) -> str:
+    """Gera o relatório HTML. Todo texto vindo do arquivo de auditoria é escapado."""
     counts   = parser.counts()
     by_cat   = parser.by_category()
     score    = parser.score or 0
-    gen_time = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    gen_time = generated_at or datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+    host     = escape(parser.host)
 
     # Cards de resumo
     summary_cards = ""
-    for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "OK"]:
+    for sev in SEVERITIES:
         m   = SEVERITY_META[sev]
         cnt = counts.get(sev, 0)
         summary_cards += f"""
@@ -195,13 +231,13 @@ def build_html(parser: AuditParser) -> str:
         for f in findings_sorted:
             m       = SEVERITY_META[f["severity"]]
             rem     = parser.get_remediation(f)
-            detail  = f"<div class='finding-detail'>{f['detail']}</div>" if f["detail"] else ""
-            rem_html= f"<div class='remediation'><strong>Remediação:</strong> {rem}</div>" if rem and f["severity"] not in ("OK",) else ""
+            detail  = f"<div class='finding-detail'>{escape(f['detail'])}</div>" if f["detail"] else ""
+            rem_html= f"<div class='remediation'><strong>Remediação:</strong> {escape(rem)}</div>" if rem and f["severity"] != "OK" else ""
             items_html += f"""
             <div class="finding-item" style="background:{m['bg']};border-left:3px solid {m['color']}">
               <div class="finding-header">
                 <span class="finding-badge" style="color:{m['color']};border-color:{m['border']}">{m['icon']} {f['severity']}</span>
-                <span class="finding-check">{f['check']}</span>
+                <span class="finding-check">{escape(f['check'])}</span>
               </div>
               {detail}
               {rem_html}
@@ -211,16 +247,18 @@ def build_html(parser: AuditParser) -> str:
         sec_counts = defaultdict(int)
         for f in findings:
             sec_counts[f["severity"]] += 1
-        count_pills = "".join(
-            f"<span class='count-pill' style='color:{SEVERITY_META[s][\"color\"]};border-color:{SEVERITY_META[s][\"border\"]}'>{n} {s}</span>"
-            for s, n in sorted(sec_counts.items(), key=lambda x: SEVERITY_ORDER.get(x[0], 99))
-        )
+        pills = []
+        for s, n in sorted(sec_counts.items(), key=lambda x: SEVERITY_ORDER.get(x[0], 99)):
+            meta = SEVERITY_META[s]
+            pills.append(
+                f"<span class='count-pill' style='color:{meta['color']};border-color:{meta['border']}'>{n} {s}</span>"
+            )
+        count_pills = "".join(pills)
 
-        sec_id = re.sub(r"[^a-z0-9]", "_", cat.lower())
         sections_html += f"""
         <details class="section-block" open>
           <summary class="section-summary">
-            <span class="section-title">{cat}</span>
+            <span class="section-title">{escape(cat)}</span>
             <span class="section-counts">{count_pills}</span>
           </summary>
           <div class="section-body">{items_html}</div>
@@ -234,21 +272,18 @@ def build_html(parser: AuditParser) -> str:
         m = SEVERITY_META[f["severity"]]
         top_html += f"""<tr>
           <td><span style="color:{m['color']}">{m['icon']} {f['severity']}</span></td>
-          <td>{f['category']}</td>
-          <td>{f['check']}</td>
+          <td>{escape(f['category'])}</td>
+          <td>{escape(f['check'])}</td>
         </tr>"""
 
     gauge_svg = score_gauge_svg(score)
-
-    # JSON para o mini gráfico de pizza dos findings
-    chart_data = json.dumps({s: counts.get(s, 0) for s in ["CRITICAL","HIGH","MEDIUM","LOW","OK"]})
 
     return f"""<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Relatório de Auditoria — {parser.host}</title>
+  <title>Relatório de Auditoria — {host}</title>
   <style>
     :root {{
       --bg:      #020c1b;
@@ -384,10 +419,10 @@ def build_html(parser: AuditParser) -> str:
     <h1>Relatório de Auditoria de Segurança</h1>
     <p>Gerado pelo Linux Security Audit Toolkit — TrustIT</p>
     <div class="meta-row">
-      <div class="meta-item">Host: <strong>{parser.host}</strong></div>
-      <div class="meta-item">OS: <strong>{parser.os or 'N/A'}</strong></div>
-      <div class="meta-item">Kernel: <strong>{parser.kernel or 'N/A'}</strong></div>
-      <div class="meta-item">Data auditoria: <strong>{parser.date or 'N/A'}</strong></div>
+      <div class="meta-item">Host: <strong>{host}</strong></div>
+      <div class="meta-item">OS: <strong>{escape(parser.os or 'N/A')}</strong></div>
+      <div class="meta-item">Kernel: <strong>{escape(parser.kernel or 'N/A')}</strong></div>
+      <div class="meta-item">Data auditoria: <strong>{escape(parser.date or 'N/A')}</strong></div>
       <div class="meta-item">Relatório gerado: <strong>{gen_time}</strong></div>
     </div>
   </div>
@@ -442,7 +477,7 @@ def main():
         print(f"ERRO: Arquivo não encontrado: {input_path}", file=sys.stderr)
         sys.exit(1)
 
-    output_path = Path(args.output) if args.output else input_path.with_suffix("_report.html")
+    output_path = Path(args.output) if args.output else default_output_path(input_path)
 
     print(f"[*] Lendo: {input_path}")
     text = input_path.read_text(encoding="utf-8", errors="replace")
@@ -454,7 +489,7 @@ def main():
     counts = parser.counts()
     total  = len(parser.findings)
     print(f"[*] Findings encontrados: {total}")
-    for sev in ["CRITICAL","HIGH","MEDIUM","LOW","OK"]:
+    for sev in SEVERITIES:
         c = counts.get(sev, 0)
         if c > 0:
             print(f"    {sev:<10}: {c}")
@@ -463,17 +498,10 @@ def main():
         print(f"[*] Score de segurança: {parser.score}/100")
     else:
         # Calcula score se não encontrou no arquivo
-        c  = counts.get("CRITICAL",0)
-        h  = counts.get("HIGH",0)
-        m  = counts.get("MEDIUM",0)
-        lo = counts.get("LOW",0)
-        ok = counts.get("OK",0)
-        issues   = c*10 + h*5 + m*2 + lo*1
-        max_pts  = total * 10 if total > 0 else 1
-        parser.score = max(0, int((max_pts - issues) / max_pts * 100))
+        parser.score = compute_score(counts)
         print(f"[*] Score calculado: {parser.score}/100")
 
-    print(f"[*] Gerando HTML...")
+    print("[*] Gerando HTML...")
     html = build_html(parser)
 
     output_path.write_text(html, encoding="utf-8")
