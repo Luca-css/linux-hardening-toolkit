@@ -8,9 +8,10 @@
 #        Cada etapa pergunta: "Aplicar? [s/N]" antes de executar.
 #
 # Uso: sudo ./hardening.sh [--dry-run] [--log DIR]
+#
+# Em --dry-run nada é alterado e o script pode rodar sem root (apenas leitura).
+# O arquivo pode ser carregado com `source` (testes bats) sem executar main.
 # =============================================================================
-
-set -euo pipefail
 
 # ── Cores ──────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
@@ -21,23 +22,55 @@ DRY_RUN=false
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_DIR="${SCRIPT_DIR}"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
-HOSTNAME_VAR="$(hostname -s)"
-LOG_FILE="${LOG_DIR}/hardening_${HOSTNAME_VAR}_${TIMESTAMP}.log"
+HOSTNAME_VAR="$(hostname -s 2>/dev/null || uname -n)"
+LOG_FILE="/dev/null"   # definido em main() após o parsing dos argumentos
 BACKUP_DIR="/root/hardening_backup_${TIMESTAMP}"
+SSHD_CONFIG="${SSHD_CONFIG:-/etc/ssh/sshd_config}"
 
 APPLIED=0
 SKIPPED=0
 ERRORS=0
 
-# Parsing de argumentos
-for arg in "$@"; do
-    case "$arg" in
-        --dry-run) DRY_RUN=true ;;
-        --log=*)   LOG_DIR="${arg#*=}" ;;
-    esac
-done
-
 # ── Helpers ────────────────────────────────────────────────────────────────
+usage() {
+    echo "Uso: sudo $0 [--dry-run] [--log DIR]"
+    echo "  --dry-run        mostra o que seria feito, sem alterar nada"
+    echo "  --log DIR        diretório do arquivo de log (padrão: diretório do script)"
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run)
+                DRY_RUN=true
+                shift
+                ;;
+            --log)
+                if [[ $# -lt 2 ]]; then
+                    echo "Opção --log requer um diretório." >&2
+                    usage >&2
+                    exit 2
+                fi
+                LOG_DIR="$2"
+                shift 2
+                ;;
+            --log=*)
+                LOG_DIR="${1#*=}"
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                echo "Opção desconhecida: $1" >&2
+                usage >&2
+                exit 2
+                ;;
+        esac
+    done
+}
+
 log() {
     local msg="$*"
     echo "$(date '+%H:%M:%S') $msg" >> "$LOG_FILE"
@@ -72,7 +105,13 @@ print_err() {
 }
 
 require_root() {
-    [[ $EUID -eq 0 ]] || { echo -e "${RED}Execute com sudo.${RESET}" >&2; exit 1; }
+    [[ $EUID -eq 0 ]] && return 0
+    if $DRY_RUN; then
+        echo -e "${YELLOW}Aviso: executando --dry-run sem root; algumas leituras podem falhar.${RESET}" >&2
+        return 0
+    fi
+    echo -e "${RED}Execute com sudo.${RESET}" >&2
+    exit 1
 }
 
 backup_file() {
@@ -117,14 +156,14 @@ apply_ok() {
 
 # Testa se sshd_config tem uma diretiva
 sshd_has() {
-    grep -qiE "^\s*${1}\s+${2}" /etc/ssh/sshd_config 2>/dev/null
+    grep -qiE "^\s*${1}\s+${2}" "$SSHD_CONFIG" 2>/dev/null
 }
 
 # Seta uma diretiva no sshd_config (add ou replace)
 sshd_set() {
     local key="$1"
     local val="$2"
-    local cfg="/etc/ssh/sshd_config"
+    local cfg="$SSHD_CONFIG"
     backup_file "$cfg"
 
     if grep -qiE "^\s*#?\s*${key}\s" "$cfg"; then
@@ -179,7 +218,7 @@ section_ssh_root() {
     print_info "PermitRootLogin no — impede acesso root direto via SSH"
 
     local current
-    current=$(grep -iE "^\s*PermitRootLogin" /etc/ssh/sshd_config 2>/dev/null | tail -1 || echo "não definido")
+    current=$(grep -iE "^\s*PermitRootLogin" "$SSHD_CONFIG" 2>/dev/null | tail -1 || echo "não definido")
     print_info "Valor atual: $current"
 
     if sshd_has "PermitRootLogin" "no"; then
@@ -187,7 +226,7 @@ section_ssh_root() {
         return
     fi
 
-    if ask_apply "Definir PermitRootLogin no em /etc/ssh/sshd_config e reiniciar sshd"; then
+    if ask_apply "Definir PermitRootLogin no em $SSHD_CONFIG e reiniciar sshd"; then
         if sshd_set "PermitRootLogin" "no" && restart_service "sshd" && restart_service "ssh"; then
             apply_ok "PermitRootLogin no"
         else
@@ -201,7 +240,7 @@ section_ssh_protocol() {
     print_header "2. SSH — Forçar Protocol 2"
     print_info "Protocol 1 tem vulnerabilidades graves de criptografia"
 
-    if ask_apply "Adicionar/confirmar 'Protocol 2' em /etc/ssh/sshd_config"; then
+    if ask_apply "Adicionar/confirmar 'Protocol 2' em $SSHD_CONFIG"; then
         sshd_set "Protocol" "2"
         restart_service "sshd" || restart_service "ssh" || true
         apply_ok "Protocol 2"
@@ -214,7 +253,7 @@ section_ssh_timeout() {
     print_info "ClientAliveInterval=300 + ClientAliveCountMax=2 → desconecta após ~10 min de inatividade"
 
     local current_interval
-    current_interval=$(grep -iE "^\s*ClientAliveInterval" /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}' || echo "não definido")
+    current_interval=$(grep -iE "^\s*ClientAliveInterval" "$SSHD_CONFIG" 2>/dev/null | awk '{print $2}' || echo "não definido")
     print_info "ClientAliveInterval atual: $current_interval"
 
     if ask_apply "Definir ClientAliveInterval 300 e ClientAliveCountMax 2"; then
@@ -245,7 +284,11 @@ section_ufw() {
     if ! command -v ufw &>/dev/null; then
         print_warn "UFW não está instalado."
         if ask_apply "Instalar ufw com apt-get"; then
-            apt-get install -y ufw 2>/dev/null && apply_ok "ufw instalado" || { print_err "Falha ao instalar ufw"; ((ERRORS++)) || true; return; }
+            if apt-get install -y ufw 2>/dev/null; then
+                apply_ok "ufw instalado"
+            else
+                print_err "Falha ao instalar ufw"; ((ERRORS++)) || true; return
+            fi
         else
             return
         fi
@@ -293,7 +336,11 @@ section_disable_services() {
             if [[ "$state" == "enabled" ]]; then
                 print_warn "$svc está habilitado"
                 if ask_apply "Desabilitar e parar o serviço $svc"; then
-                    systemctl disable --now "$svc" 2>/dev/null && apply_ok "$svc desabilitado" || { print_err "Falha em $svc"; ((ERRORS++)) || true; }
+                    if systemctl disable --now "$svc" 2>/dev/null; then
+                        apply_ok "$svc desabilitado"
+                    else
+                        print_err "Falha em $svc"; ((ERRORS++)) || true
+                    fi
                 fi
             else
                 print_ok "$svc já está desabilitado"
@@ -356,7 +403,11 @@ section_sysctl() {
             done
         } > "$sysctl_file"
 
-        sysctl -p "$sysctl_file" &>/dev/null && apply_ok "Parâmetros sysctl aplicados ($sysctl_file)" || { print_err "sysctl -p falhou"; ((ERRORS++)) || true; }
+        if sysctl -p "$sysctl_file" &>/dev/null; then
+            apply_ok "Parâmetros sysctl aplicados ($sysctl_file)"
+        else
+            print_err "sysctl -p falhou"; ((ERRORS++)) || true
+        fi
     fi
 }
 
@@ -545,8 +596,10 @@ print_summary() {
 
 # ── MAIN ───────────────────────────────────────────────────────────────────
 main() {
+    parse_args "$@"
     require_root
     mkdir -p "$LOG_DIR"
+    LOG_FILE="${LOG_DIR}/hardening_${HOSTNAME_VAR}_${TIMESTAMP}.log"
     print_banner
 
     section_ssh_root
@@ -563,4 +616,7 @@ main() {
     print_summary
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    set -euo pipefail
+    main "$@"
+fi

@@ -5,9 +5,10 @@
 #
 # Uso: sudo ./audit.sh [--output DIR]
 # Gera relatório colorido no terminal E arquivo .txt no diretório de saída.
+#
+# O script pode ser carregado com `source` (ex.: testes bats) sem executar a
+# auditoria: main só roda quando o arquivo é executado diretamente.
 # =============================================================================
-
-set -euo pipefail
 
 # ── Cores ──────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; YELLOW='\033[1;33m'; GREEN='\033[0;32m'
@@ -15,10 +16,15 @@ CYAN='\033[0;36m'; BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
 
 # ── Configurações ──────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OUTPUT_DIR="${1:-$SCRIPT_DIR}"
-HOSTNAME_VAR="$(hostname -s)"
+OUTPUT_DIR="$SCRIPT_DIR"
+HOSTNAME_VAR="$(hostname -s 2>/dev/null || uname -n)"
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
-REPORT_FILE="${OUTPUT_DIR}/audit_${HOSTNAME_VAR}_${TIMESTAMP}.txt"
+REPORT_FILE=""   # definido em main() após o parsing dos argumentos
+
+# Arquivos auditados (sobrescrevíveis via ambiente, usado nos testes)
+PASSWD_FILE="${PASSWD_FILE:-/etc/passwd}"
+SHADOW_FILE="${SHADOW_FILE:-/etc/shadow}"
+SSHD_CONFIG="${SSHD_CONFIG:-/etc/ssh/sshd_config}"
 
 # Contadores de severidade
 CNT_CRITICAL=0
@@ -29,21 +35,57 @@ CNT_OK=0
 FINDINGS=()   # Array de findings para o arquivo texto
 
 # ── Helpers ────────────────────────────────────────────────────────────────
+usage() {
+    echo "Uso: sudo $0 [--output DIR]"
+    echo "  --output, -o DIR   diretório do relatório .txt (padrão: diretório do script)"
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --output|-o)
+                if [[ $# -lt 2 ]]; then
+                    echo "Opção $1 requer um diretório." >&2
+                    usage >&2
+                    exit 2
+                fi
+                OUTPUT_DIR="$2"
+                shift 2
+                ;;
+            --output=*)
+                OUTPUT_DIR="${1#*=}"
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                # Compatibilidade: diretório de saída como argumento posicional
+                OUTPUT_DIR="$1"
+                shift
+                ;;
+        esac
+    done
+}
+
 print_header() {
     local title="$1"
     echo ""
     echo -e "${CYAN}${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
     echo -e "${CYAN}${BOLD}  $title${RESET}"
     echo -e "${CYAN}${BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${RESET}"
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" >> "$REPORT_FILE"
-    echo "  $title" >> "$REPORT_FILE"
-    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━" >> "$REPORT_FILE"
+    {
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+        echo "  $title"
+        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    } >> "$REPORT_FILE"
 }
 
 finding() {
     local severity="$1"
     local check="$2"
-    local detail="$3"
+    local detail="${3:-}"
 
     case "$severity" in
         CRITICAL)
@@ -98,7 +140,7 @@ print_banner() {
     echo -e "${DIM}Host    : ${HOSTNAME_VAR}${RESET}"
     echo -e "${DIM}Data    : $(date '+%d/%m/%Y %H:%M:%S')${RESET}"
     echo -e "${DIM}Kernel  : $(uname -r)${RESET}"
-    echo -e "${DIM}OS      : $(cat /etc/os-release 2>/dev/null | grep PRETTY_NAME | cut -d= -f2 | tr -d '"' || echo 'Desconhecido')${RESET}"
+    echo -e "${DIM}OS      : $(grep PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"' || echo 'Desconhecido')${RESET}"
     echo -e "${DIM}Relatório: $REPORT_FILE${RESET}"
     echo ""
 
@@ -109,7 +151,7 @@ print_banner() {
         echo "Host    : ${HOSTNAME_VAR}"
         echo "Data    : $(date '+%d/%m/%Y %H:%M:%S')"
         echo "Kernel  : $(uname -r)"
-        echo "OS      : $(cat /etc/os-release 2>/dev/null | grep PRETTY_NAME | cut -d= -f2 | tr -d '"' || echo 'Desconhecido')"
+        echo "OS      : $(grep PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"' || echo 'Desconhecido')"
         echo ""
     } > "$REPORT_FILE"
 }
@@ -119,7 +161,7 @@ check_uid0() {
     print_header "1. USUÁRIOS COM UID 0 (ROOT DUPLICADO)"
 
     local uid0_users
-    uid0_users=$(awk -F: '($3 == 0) {print $1}' /etc/passwd)
+    uid0_users=$(awk -F: '($3 == 0) {print $1}' "$PASSWD_FILE")
     local count
     count=$(echo "$uid0_users" | grep -c "." || true)
 
@@ -137,7 +179,7 @@ check_empty_passwords() {
     print_header "2. CONTAS SEM SENHA"
 
     local no_pass
-    no_pass=$(awk -F: '($2 == "" || $2 == "!!" || $2 == "!") {print $1}' /etc/shadow 2>/dev/null || true)
+    no_pass=$(awk -F: '($2 == "" || $2 == "!!" || $2 == "!") {print $1}' "$SHADOW_FILE" 2>/dev/null || true)
 
     if [[ -z "$no_pass" ]]; then
         finding "OK" "Nenhuma conta com senha vazia ou bloqueada encontrada"
@@ -149,7 +191,7 @@ check_empty_passwords() {
 
     # Contas com ! (lock) mas que ainda podem usar chaves SSH
     local locked_ssh
-    locked_ssh=$(awk -F: '($2 ~ /^!/) {print $1}' /etc/shadow 2>/dev/null | grep -v "^#" || true)
+    locked_ssh=$(awk -F: '($2 ~ /^!/) {print $1}' "$SHADOW_FILE" 2>/dev/null | grep -v "^#" || true)
     if [[ -n "$locked_ssh" ]]; then
         finding "LOW" "Contas bloqueadas (!) ainda podem usar chave SSH" "$(echo "$locked_ssh" | tr '\n' ' ')"
     fi
@@ -244,7 +286,7 @@ check_file_permissions() {
         local expected="${expected_perms[$file]}"
 
         if [[ "$actual" -le "$expected" ]] 2>/dev/null; then
-            finding "OK" "$file — permissão $actual (esperado <= $actual)"
+            finding "OK" "$file — permissão $actual (esperado <= $expected)"
         else
             finding "HIGH" "Permissão incorreta em $file" "Atual: $actual | Esperado: $expected | Dono: $owner"
         fi
@@ -265,7 +307,7 @@ check_file_permissions() {
 check_ssh_config() {
     print_header "6. CONFIGURAÇÃO DO SSH (sshd_config)"
 
-    local sshd_config="/etc/ssh/sshd_config"
+    local sshd_config="$SSHD_CONFIG"
     if [[ ! -f "$sshd_config" ]]; then
         finding "MEDIUM" "sshd_config não encontrado" "SSH pode não estar instalado"
         return
@@ -313,7 +355,8 @@ check_ssh_config() {
 
     # MaxAuthTries
     local mat
-    mat=$(grep -i "^\s*MaxAuthTries" "$sshd_config" | awk '{print $2}' | tail -1 || echo "6")
+    mat=$(grep -i "^\s*MaxAuthTries" "$sshd_config" | awk '{print $2}' | tail -1 || true)
+    mat="${mat:-6}"   # padrão do OpenSSH quando não definido
     if [[ -n "$mat" && "$mat" -gt 4 ]]; then
         finding "MEDIUM" "MaxAuthTries = $mat (valor alto)" "Recomendado: MaxAuthTries 3"
     else
@@ -361,7 +404,7 @@ check_firewall() {
     # iptables (fallback)
     if command -v iptables &>/dev/null; then
         local rules_count
-        rules_count=$(iptables -L 2>/dev/null | grep -c "^ACCEPT\|^DROP\|^REJECT" || echo "0")
+        rules_count=$(iptables -L 2>/dev/null | grep -c "^ACCEPT\|^DROP\|^REJECT" || true)
         if [[ "$rules_count" -gt 3 ]]; then
             finding "OK" "iptables com $rules_count regras ativas"
             found_fw=true
@@ -389,7 +432,7 @@ check_logins() {
     # Tentativas de login falhas
     if command -v lastb &>/dev/null; then
         local fail_count
-        fail_count=$(lastb 2>/dev/null | wc -l || echo "0")
+        fail_count=$(lastb 2>/dev/null | wc -l || true)
         fail_count=$((fail_count - 2))  # remove linhas de cabeçalho
         if [[ $fail_count -gt 50 ]]; then
             finding "HIGH" "Alto número de falhas de login: $fail_count" "Possível ataque de força bruta — verifique fail2ban"
@@ -414,6 +457,11 @@ check_logins() {
 }
 
 # ── VERIFICAÇÃO 9: Crontabs ───────────────────────────────────────────────
+# Retorna 0 se a linha de cron contém padrões comuns de download/execução
+is_suspicious_cron_line() {
+    grep -qE "(wget|curl|bash|/tmp/|/dev/shm|nc |ncat|python.*-c|perl.*-e|base64.*|eval)" <<< "$1"
+}
+
 check_crontabs() {
     print_header "9. CRONTABS DE TODOS OS USUÁRIOS"
 
@@ -427,14 +475,14 @@ check_crontabs() {
             user=$(basename "$cron_file")
             echo -e "  ${DIM}Crontab de $user:${RESET}"
             echo "  Crontab de $user:" >> "$REPORT_FILE"
-            cat "$cron_file" | grep -v "^#\|^$" | head -10 | while IFS= read -r line; do
+            # Process substitution (e não pipe) para que finding() atualize os contadores
+            while IFS= read -r line; do
                 echo "    $line"
                 echo "    $line" >> "$REPORT_FILE"
-                # Verifica comandos suspeitos
-                if echo "$line" | grep -qE "(wget|curl|bash|/tmp/|/dev/shm|nc |ncat|python.*-c|perl.*-e|base64.*|eval)" 2>/dev/null; then
+                if is_suspicious_cron_line "$line"; then
                     finding "HIGH" "Cron suspeito em $user" "Linha: $line"
                 fi
-            done
+            done < <(grep -v "^#\|^$" "$cron_file" | head -10)
             ((found_cron++)) || true
         done < <(find "$dir" -type f -print0 2>/dev/null)
     done
@@ -443,7 +491,7 @@ check_crontabs() {
     for cron_dir in /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly; do
         [[ -d "$cron_dir" ]] && {
             local items
-            items=$(ls "$cron_dir" 2>/dev/null | wc -l)
+            items=$(find "$cron_dir" -mindepth 1 -maxdepth 1 ! -name '.*' 2>/dev/null | wc -l)
             echo -e "  ${DIM}$cron_dir: $items arquivo(s)${RESET}"
             echo "  $cron_dir: $items arquivo(s)" >> "$REPORT_FILE"
         }
@@ -461,7 +509,7 @@ check_suid_sgid() {
     local suid_files
     suid_files=$(find /usr /bin /sbin -type f \( -perm -4000 -o -perm -2000 \) 2>/dev/null | sort)
     local count
-    count=$(echo "$suid_files" | grep -c "." || echo "0")
+    count=$(echo "$suid_files" | grep -c "." || true)
 
     echo -e "  ${DIM}Total de arquivos SUID/SGID encontrados: $count${RESET}"
     echo "  Total de arquivos SUID/SGID encontrados: $count" >> "$REPORT_FILE"
@@ -508,7 +556,7 @@ check_kernel() {
     # Verifica se há atualizações pendentes (se apt disponível)
     if command -v apt-get &>/dev/null; then
         local updates
-        updates=$(apt-get -s upgrade 2>/dev/null | grep -c "^Inst" || echo "0")
+        updates=$(apt-get -s upgrade 2>/dev/null | grep -c "^Inst" || true)
         if [[ "$updates" -gt 50 ]]; then
             finding "HIGH" "$updates atualizações pendentes (apt)" "Execute: apt-get upgrade"
         elif [[ "$updates" -gt 0 ]]; then
@@ -520,7 +568,7 @@ check_kernel() {
         local cmd="yum"
         command -v dnf &>/dev/null && cmd="dnf"
         local updates
-        updates=$($cmd check-update 2>/dev/null | grep -c "." || echo "0")
+        updates=$("$cmd" check-update 2>/dev/null | grep -c "." || true)
         if [[ "$updates" -gt 5 ]]; then
             finding "MEDIUM" "$updates atualizações pendentes ($cmd)" "Execute: $cmd update"
         else
@@ -605,15 +653,26 @@ check_security_tools() {
 }
 
 # ── RELATÓRIO FINAL ────────────────────────────────────────────────────────
-print_score() {
-    local total=$((CNT_CRITICAL + CNT_HIGH + CNT_MEDIUM + CNT_LOW + CNT_OK))
-    local issues=$((CNT_CRITICAL * 10 + CNT_HIGH * 5 + CNT_MEDIUM * 2 + CNT_LOW * 1))
+# Score 0–100: cada finding vale 10 pontos; CRITICAL perde 10, HIGH 5,
+# MEDIUM 2 e LOW 1. Uso: compute_score CRITICAL HIGH MEDIUM LOW OK
+compute_score() {
+    local critical="$1" high="$2" medium="$3" low="$4" ok="$5"
+    local total=$((critical + high + medium + low + ok))
+    local issues=$((critical * 10 + high * 5 + medium * 2 + low * 1))
     local max_possible=$((total * 10))
     local score=0
     if [[ $max_possible -gt 0 ]]; then
         score=$(( (max_possible - issues) * 100 / max_possible ))
     fi
-    [[ $score -lt 0 ]] && score=0
+    if [[ $score -lt 0 ]]; then
+        score=0
+    fi
+    echo "$score"
+}
+
+print_score() {
+    local score
+    score=$(compute_score "$CNT_CRITICAL" "$CNT_HIGH" "$CNT_MEDIUM" "$CNT_LOW" "$CNT_OK")
 
     local score_color
     if   [[ $score -ge 80 ]]; then score_color="$GREEN"
@@ -658,8 +717,10 @@ print_score() {
 
 # ── MAIN ───────────────────────────────────────────────────────────────────
 main() {
+    parse_args "$@"
     require_root
     mkdir -p "$OUTPUT_DIR"
+    REPORT_FILE="${OUTPUT_DIR}/audit_${HOSTNAME_VAR}_${TIMESTAMP}.txt"
     print_banner
 
     check_uid0
@@ -677,4 +738,7 @@ main() {
     print_score
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    set -euo pipefail
+    main "$@"
+fi
